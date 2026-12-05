@@ -482,8 +482,7 @@ impl Aria2Downloader {
         }
 
         let child = cmd.spawn().map_err(Error::ProcessStart)?;
-        let client =
-            connect_with_retry(port, &secret, Duration::from_secs(10)).await?;
+        let client = connect_with_retry(port, &secret, Duration::from_secs(10)).await?;
         let client = Arc::new(client);
         self.shared
             .active_generation
@@ -674,14 +673,43 @@ async fn connect_with_retry(port: u16, secret: &str, timeout: Duration) -> Resul
     }
 }
 
+/// The longest `stop_process` waits for a poll or a cancel still using the
+/// RPC client before it kills aria2c anyway.
+const CLIENT_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Time for the RPC client's background task to see that the client is gone.
+const CLIENT_CLOSE_GRACE: Duration = Duration::from_millis(50);
+
 async fn stop_process(shared: &Shared) {
     let mut guard = shared.process.lock().await;
-    if let Some(mut ctx) = guard.take() {
+    if let Some(ProcessCtx { mut child, client }) = guard.take() {
         shared.active_generation.store(0, Ordering::Release);
         fail_all_tasks(shared, "aria2c process stopped");
-        let _ = ctx.child.kill().await;
+        // Close the RPC client before aria2c goes: if aria2c died first, the
+        // client's background task would read a reset connection, log it as
+        // an error and try to reconnect. Nothing to wait for if aria2c has
+        // already exited.
+        if matches!(child.try_wait(), Ok(None)) {
+            close_client(client).await;
+        }
+        let _ = child.kill().await;
         tracing::info!("aria2c stopped");
     }
+}
+
+/// Drops `client` and waits, briefly, for its background task to stop: it
+/// stops once every handle is dropped, and a poll or a cancel may hold one
+/// for the call it is making.
+async fn close_client(client: Arc<Client>) {
+    let client = {
+        let weak = Arc::downgrade(&client);
+        drop(client);
+        weak
+    };
+    let deadline = Instant::now() + CLIENT_RELEASE_TIMEOUT;
+    while client.strong_count() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(CLIENT_CLOSE_GRACE).await;
 }
 
 fn is_generation_active(shared: &Shared, generation: u64) -> bool {
@@ -1493,5 +1521,84 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    /// Counts the errors aria2-rs logs on the current thread.
+    struct Aria2RsErrors(Arc<AtomicU64>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Aria2RsErrors {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if *meta.level() == tracing::Level::ERROR && meta.target().starts_with("aria2_rs") {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_while_aria2c_runs_logs_no_rpc_error() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let errors = Arc::new(AtomicU64::new(0));
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Aria2RsErrors(errors.clone())),
+        );
+        let server = TestHttpServer::start(vec![(
+            "/slow.bin".into(),
+            HttpResponse::slow_ok(vec![b'z'; 512 * 1024], 16 * 1024, Duration::from_millis(30)),
+        )]);
+        let dir = TestDir::new();
+        let dl = test_downloader(Duration::from_secs(5));
+        let mut handle = dl
+            .download(
+                &server.url("/slow.bin"),
+                Some(download_options(&dir, "slow.bin")),
+            )
+            .await
+            .expect("submit slow download");
+        wait_for_active(&mut handle).await;
+
+        let started = Instant::now();
+        dl.shutdown().await.expect("shutdown running downloader");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!dl.is_running().await);
+        // Time for the client's background task to log what it reads.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_after_idle_stop_does_not_wait() {
+        let server = TestHttpServer::start(vec![(
+            "/small.bin".into(),
+            HttpResponse::ok(b"small".to_vec()),
+        )]);
+        let dir = TestDir::new();
+        let dl = test_downloader(Duration::from_millis(200));
+        let handle = dl
+            .download(
+                &server.url("/small.bin"),
+                Some(download_options(&dir, "small.bin")),
+            )
+            .await
+            .expect("submit download");
+        wait_for_download(handle).await.expect("download completes");
+        wait_for_idle_shutdown(&dl).await;
+
+        let started = Instant::now();
+        dl.shutdown().await.expect("shutdown stopped downloader");
+        assert!(
+            started.elapsed() < Duration::from_millis(20),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
